@@ -34,6 +34,19 @@ function ensureSuccess(result, operation) {
 
 export class ValidationError extends Error {}
 
+function hasSubscribedLotteries(value) {
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) && parsed.length > 0;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 const pad = (value) => String(value).padStart(2, "0");
 
 /** 通知正文里的开奖号码。手机本机核对失败时，用户看到的就是这一行。 */
@@ -133,6 +146,7 @@ export class DrawPushStore {
    * 写完再读回 `claim_id` 确认归属，不依赖复合主键的 RETURNING 行为。
    */
   async claim(lotteryType, issue, claimId, now = Date.now()) {
+    this.lastClaimSummary = null;
     const legacy = ensureSuccess(
       await this.db.from("draw_push_log")
         .select("delivered")
@@ -142,16 +156,40 @@ export class DrawPushStore {
         .limit(1),
       "read legacy draw push log",
     );
-    if (legacy.length) return [];
+    if (legacy.length) {
+      this.lastClaimSummary = { reason: "legacy_logged" };
+      return [];
+    }
 
-    const activeDevices = ensureSuccess(
+    const allDevices = ensureSuccess(
       await this.db.from("push_devices")
-        .select("token,environment,passive_draws,lotteries")
-        .eq("disabled", false)
+        .select("token,environment,passive_draws,lotteries,disabled")
         .order("token", { ascending: true }),
       "list push devices",
-    ).filter((row) => Array.isArray(row.lotteries) && row.lotteries.length > 0);
-    if (!activeDevices.length) return [];
+    );
+    let disabledDevices = 0;
+    let unsubscribedDevices = 0;
+    const activeDevices = [];
+    for (const row of allDevices) {
+      if (row.disabled) {
+        disabledDevices += 1;
+        continue;
+      }
+      if (!hasSubscribedLotteries(row.lotteries)) {
+        unsubscribedDevices += 1;
+        continue;
+      }
+      activeDevices.push(row);
+    }
+    if (!activeDevices.length) {
+      this.lastClaimSummary = {
+        reason: "no_active_devices",
+        total_devices: allDevices.length,
+        disabled_devices: disabledDevices,
+        unsubscribed_devices: unsubscribedDevices,
+      };
+      return [];
+    }
 
     const existingRows = ensureSuccess(
       await this.db.from("draw_push_deliveries")
@@ -162,17 +200,32 @@ export class DrawPushStore {
     );
     const byToken = new Map(existingRows.map((row) => [row.device_token, row]));
 
+    let acceptedDeliveries = 0;
+    let leasedDeliveries = 0;
+    let exhaustedDeliveries = 0;
+    let inactiveDeliveries = 0;
     const candidates = [];
     for (const device of activeDevices) {
       const existing = byToken.get(device.token);
       if (existing) {
-        if (existing.accepted_at != null) continue;
-        if ((existing.attempts ?? 0) >= MAX_DELIVERY_ATTEMPTS) continue;
-        if ((existing.last_error ?? "") === "inactive_device") continue;
+        if (existing.accepted_at != null) { acceptedDeliveries += 1; continue; }
+        if ((existing.attempts ?? 0) >= MAX_DELIVERY_ATTEMPTS) { exhaustedDeliveries += 1; continue; }
+        if ((existing.last_error ?? "") === "inactive_device") { inactiveDeliveries += 1; continue; }
         const leaseMs = existing.lease_until ? Date.parse(existing.lease_until) : Number.NEGATIVE_INFINITY;
-        if (Number.isFinite(leaseMs) && leaseMs > now) continue;
+        if (Number.isFinite(leaseMs) && leaseMs > now) { leasedDeliveries += 1; continue; }
       }
       candidates.push({ device, existing, attempts: existing?.attempts ?? 0 });
+    }
+    if (!candidates.length) {
+      this.lastClaimSummary = {
+        reason: "all_settled_or_cooldown",
+        active_devices: activeDevices.length,
+        accepted_deliveries: acceptedDeliveries,
+        leased_deliveries: leasedDeliveries,
+        exhausted_deliveries: exhaustedDeliveries,
+        inactive_deliveries: inactiveDeliveries,
+      };
+      return [];
     }
     candidates.sort((a, b) => (a.attempts - b.attempts) || (a.device.token < b.device.token ? -1 : a.device.token > b.device.token ? 1 : 0));
 
@@ -226,6 +279,13 @@ export class DrawPushStore {
         });
       }
     }
+    if (!claimed.length) {
+      this.lastClaimSummary = {
+        reason: "claim_conflict",
+        active_devices: activeDevices.length,
+        candidates: candidates.length,
+      };
+    }
     return claimed;
   }
 
@@ -260,7 +320,12 @@ export async function pushDraw({
 
   const claimId = randomUUID();
   const devices = await store.claim(lotteryType, issue, claimId);
-  if (!devices.length) return { push: "no_pending_devices" };
+  if (!devices.length) {
+    return {
+      push: "no_pending_devices",
+      ...(store.lastClaimSummary ? { detail: store.lastClaimSummary } : {}),
+    };
+  }
 
   const name = lotteryNames[lotteryType] ?? lotteryType;
   const results = await apns.send(devices, {

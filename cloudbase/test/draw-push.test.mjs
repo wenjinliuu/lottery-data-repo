@@ -124,7 +124,9 @@ test("APNs failures are retried after lease expiry without resending to accepted
 
   // 冷却租约尚未过期前不会立刻重推
   const duringCooldown = await pushDraw({ lotteryType: "ssq", issue: "2026130", store, apns });
-  assert.deepEqual(duringCooldown, { push: "no_pending_devices" });
+  assert.equal(duringCooldown.push, "no_pending_devices");
+  assert.equal(duringCooldown.detail.reason, "all_settled_or_cooldown");
+  assert.equal(duringCooldown.detail.leased_deliveries, 1);
 
   // 租约过期后只重推上次短暂失败的 tokenC，已接受的 TOKEN_A 和已失效的 TOKEN_B 不再认领
   db.tables.draw_push_deliveries.find((d) => d.device_token === tokenC).lease_until = "2020-01-01T00:00:00.000Z";
@@ -134,7 +136,9 @@ test("APNs failures are retried after lease expiry without resending to accepted
   assert.equal(db.tables.draw_push_deliveries.find((d) => d.device_token === tokenC).attempts, 2);
 
   // 全部接受后再次运行不重推
-  assert.deepEqual(await pushDraw({ lotteryType: "ssq", issue: "2026130", store, apns }), { push: "no_pending_devices" });
+  const done = await pushDraw({ lotteryType: "ssq", issue: "2026130", store, apns });
+  assert.equal(done.push, "no_pending_devices");
+  assert.equal(done.detail.accepted_deliveries, 2);
 });
 
 test("legacy delivered log, max attempts, and disabled/unsubscribed devices are skipped", async () => {
@@ -196,7 +200,9 @@ test("missing configuration, missing numbers, and an empty claim are distinct", 
   const store = new DrawPushStore(db);
   const apns = fakeApns();
   assert.deepEqual(await pushDraw({ lotteryType: "ssq", issue: "2026130", store, apns: null }), { push: "not_configured" });
-  assert.deepEqual(await pushDraw({ lotteryType: "ssq", issue: "2026130", store, apns }), { push: "no_pending_devices" });
+  const empty = await pushDraw({ lotteryType: "ssq", issue: "2026130", store, apns });
+  assert.equal(empty.push, "no_pending_devices");
+  assert.equal(empty.detail.reason, "no_active_devices");
   assert.deepEqual(await pushDraw({ lotteryType: "ssq", issue: "2099001", store, apns }), { push: "no_numbers" });
   assert.deepEqual(apns.sent, []);
 });
