@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DrawPushStore, drawPayload, numbersText, pushDraw } from "../src/draw-push.mjs";
 import { handleHttp } from "../src/api-handler.mjs";
+import { createCloudBaseDatabase } from "../src/repository.mjs";
 import { createFakeDb } from "./fake-db.mjs";
 import { LOTTERY_TYPES } from "../src/api-contract.mjs";
 import { authenticatedEvent, testAccess } from "./access-fixture.mjs";
@@ -90,33 +91,19 @@ test("随通知下发的开奖数据：只留核对要用的字段，放不下�
   assert.ok(Buffer.byteLength(JSON.stringify(trimmed)) < 3600);
 });
 
-test("APNs failures are retried without resending to accepted or expired devices", async () => {
-  const db = createFakeDb({ lottery_draws: [ssqRow], draw_push_deliveries: [] });
+test("APNs failures are retried after lease expiry without resending to accepted or expired devices", async () => {
+  const db = createFakeDb({ lottery_draws: [ssqRow], draw_push_deliveries: [], draw_push_log: [] });
   const store = new DrawPushStore(db);
   const tokenC = "cc".repeat(32);
-  await store.registerDevice({ token: TOKEN_A, enabled: true });
+  await store.registerDevice({ token: TOKEN_A, enabled: true, passive_draws: true });
   await store.registerDevice({ token: TOKEN_B, enabled: true });
-  await store.registerDevice({ token: tokenC, enabled: true });
-  // The real claim/lease query is in the migration. This fixture supplies the
-  // eligible result of that query and exercises the real update payload.
-  const claimed = [];
-  db.rpc = async (method, args) => {
-    assert.equal(method, "claim_draw_push_deliveries");
-    const list = claimed.length ? [tokenC] : [TOKEN_A, TOKEN_B, tokenC];
-    claimed.push(args.p_claim_id);
-    for (const token of list) {
-      const row = db.tables.draw_push_deliveries.find((item) => item.device_token === token);
-      if (row) row.claim_id = args.p_claim_id;
-      else db.tables.draw_push_deliveries.push({
-        lottery_type: "ssq", issue: "2026130", device_token: token, claim_id: args.p_claim_id,
-      });
-    }
-    return { data: list.map((token) => ({ device_token: token, environment: "production" })) };
-  };
+  await store.registerDevice({ token: tokenC, enabled: true, passive_draws: true });
   const sent = [];
+  const sentDevices = [];
   const apns = {
     send: async (devices, message) => {
       sent.push(devices.map((d) => d.token));
+      sentDevices.push(devices);
       assert.equal(message.contentAvailable, true);
       assert.equal(message.mutableContent, true);
       assert.equal(message.collapseId, "draw-ssq-2026130");
@@ -130,16 +117,82 @@ test("APNs failures are retried without resending to accepted or expired devices
   const first = await pushDraw({ lotteryType: "ssq", issue: "2026130", store, apns });
   assert.deepEqual([first.push, first.accepted], ["partial_failure", 1]);
   assert.equal(first.push_errors.ServiceUnavailable, 1);
+  assert.equal(sentDevices[0].find((d) => d.token === TOKEN_A).passiveDraws, true);
+  assert.equal(sentDevices[0].find((d) => d.token === TOKEN_B).passiveDraws, false);
   assert.equal(db.tables.push_devices.find((d) => d.token === TOKEN_B).disabled, true);
   assert.equal(db.tables.draw_push_deliveries.find((d) => d.device_token === tokenC).accepted_at, null);
+
+  // 冷却租约尚未过期前不会立刻重推
+  const duringCooldown = await pushDraw({ lotteryType: "ssq", issue: "2026130", store, apns });
+  assert.deepEqual(duringCooldown, { push: "no_pending_devices" });
+
+  // 租约过期后只重推上次短暂失败的 tokenC，已接受的 TOKEN_A 和已失效的 TOKEN_B 不再认领
+  db.tables.draw_push_deliveries.find((d) => d.device_token === tokenC).lease_until = "2020-01-01T00:00:00.000Z";
   const retry = await pushDraw({ lotteryType: "ssq", issue: "2026130", store, apns });
   assert.deepEqual([retry.push, retry.accepted], ["accepted", 1]);
   assert.deepEqual(sent, [[TOKEN_A, TOKEN_B, tokenC], [tokenC]]);
+  assert.equal(db.tables.draw_push_deliveries.find((d) => d.device_token === tokenC).attempts, 2);
+
+  // 全部接受后再次运行不重推
+  assert.deepEqual(await pushDraw({ lotteryType: "ssq", issue: "2026130", store, apns }), { push: "no_pending_devices" });
+});
+
+test("legacy delivered log, max attempts, and disabled/unsubscribed devices are skipped", async () => {
+  const db = createFakeDb({
+    lottery_draws: [ssqRow],
+    draw_push_log: [{ lottery_type: "ssq", issue: "2026130", delivered: 1 }],
+  });
+  const store = new DrawPushStore(db);
+  await store.registerDevice({ token: TOKEN_A, enabled: true });
+  assert.deepEqual(await store.claim("ssq", "2026130", "claim-1"), []);
+
+  // 移除旧日志后，验证 5 次重试上限与退订设备过滤
+  db.tables.draw_push_log = [];
+  await store.registerDevice({ token: TOKEN_B, enabled: false });
+  db.tables.draw_push_deliveries = [{
+    lottery_type: "ssq",
+    issue: "2026130",
+    device_token: TOKEN_A,
+    attempts: 5,
+    accepted_at: null,
+    lease_until: "2020-01-01T00:00:00.000Z",
+    last_error: "ServiceUnavailable",
+  }];
+  assert.deepEqual(await store.claim("ssq", "2026130", "claim-2"), []);
+});
+
+test("real @cloudbase/node-sdk rdb client has no rpc method and claim uses only supported from() queries", async () => {
+  const realDb = createCloudBaseDatabase("test-env", "test-key");
+  assert.equal(typeof realDb.rpc, "undefined");
+  assert.equal(typeof realDb.from, "function");
+
+  const requests = [];
+  realDb.fetch = async (url, options = {}) => {
+    requests.push({ url: String(url), method: options.method ?? "GET" });
+    if (String(url).includes("/draw_push_log")) {
+      return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (String(url).includes("/push_devices")) {
+      return new Response(JSON.stringify([{
+        token: TOKEN_A, environment: "production", passive_draws: true, lotteries: ["ssq"],
+      }]), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (String(url).includes("/draw_push_deliveries") && (options.method ?? "GET") === "GET") {
+      const body = String(url).includes("claim_id")
+        ? [{ claim_id: "claim-real-1", accepted_at: null }]
+        : [];
+      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return new Response("[]", { status: 201, headers: { "content-type": "application/json" } });
+  };
+  const store = new DrawPushStore(realDb);
+  const claimed = await store.claim("ssq", "2026130", "claim-real-1");
+  assert.deepEqual(claimed, [{ token: TOKEN_A, environment: "production", passiveDraws: true }]);
+  assert.ok(requests.every((item) => !item.url.includes("/rpc/")));
 });
 
 test("missing configuration, missing numbers, and an empty claim are distinct", async () => {
   const db = createFakeDb({ lottery_draws: [ssqRow] });
-  db.rpc = async () => ({ data: [] });
   const store = new DrawPushStore(db);
   const apns = fakeApns();
   assert.deepEqual(await pushDraw({ lotteryType: "ssq", issue: "2026130", store, apns: null }), { push: "not_configured" });
@@ -150,7 +203,9 @@ test("missing configuration, missing numbers, and an empty claim are distinct", 
 
 test("a partially collected issue never consumes its notification claim", async () => {
   const db = createFakeDb({ lottery_draws: [{ ...ssqRow, numbers: { red: [1, 2, 3, 4, 5, 6] } }] });
-  db.rpc = async () => assert.fail("wait for the blue ball before claiming deliveries");
-  assert.deepEqual(await pushDraw({ lotteryType: "ssq", issue: ssqRow.issue, store: new DrawPushStore(db), apns: fakeApns() }),
+  const store = new DrawPushStore(db);
+  await store.registerDevice({ token: TOKEN_A, enabled: true });
+  assert.deepEqual(await pushDraw({ lotteryType: "ssq", issue: ssqRow.issue, store, apns: fakeApns() }),
     { push: "no_numbers" });
+  assert.equal(db.tables.draw_push_deliveries?.length ?? 0, 0);
 });

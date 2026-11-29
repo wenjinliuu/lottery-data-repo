@@ -13,6 +13,7 @@ export function createFakeDb(seed = {}) {
     const api = {
       select() { return api; },
       eq(column, value) { state.filters.push((row) => row[column] === value); return api; },
+      is(column, value) { state.filters.push((row) => (value === null ? row[column] == null : row[column] === value)); return api; },
       in(column, values) { state.filters.push((row) => values.includes(row[column])); return api; },
       gt(column, value) { state.filters.push((row) => row[column] > value); return api; },
       order(column, { ascending = true } = {}) { state.orders.push([column, ascending]); return api; },

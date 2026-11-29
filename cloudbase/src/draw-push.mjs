@@ -17,6 +17,9 @@ const lotteryNames = configUrl
 
 // APNs 整条通知上限 4096 字节，给 aps 和外壳留出余量。
 const DRAW_PAYLOAD_LIMIT = 3400;
+const CLAIM_BATCH_LIMIT = 500;
+const MAX_DELIVERY_ATTEMPTS = 5;
+const CLAIM_LEASE_MS = 3 * 60 * 1000;
 const DRAW_COLUMNS = [
   "issue", "draw_date", "draw_time", "numbers", "prize_pool", "sales_amount",
   "prize_details", "source_fetched_at", "data_status",
@@ -122,13 +125,108 @@ export class DrawPushStore {
     return rows[0] ?? null;
   }
 
-  async claim(lotteryType, issue, claimId) {
-    const rows = ensureSuccess(await this.db.rpc("claim_draw_push_deliveries", {
-      p_lottery_type: lotteryType, p_issue: issue, p_claim_id: claimId,
-    }), "claim draw push deliveries");
-    return rows.map(({ device_token, environment, passive_draws }) => ({
-      token: device_token, environment, passiveDraws: passive_draws === true,
-    }));
+  /**
+   * 认领本期尚未被 APNs 接受的设备。
+   *
+   * 注意：`@cloudbase/node-sdk` 的 `app.rdb()` 只提供 `from(table)` 表操作，没有 `.rpc()` 方法；
+   * 这里直接用 `draw_push_deliveries` 上的 `ignoreDuplicates` / `attempts` 乐观锁实现并发安全认领，
+   * 写完再读回 `claim_id` 确认归属，不依赖复合主键的 RETURNING 行为。
+   */
+  async claim(lotteryType, issue, claimId, now = Date.now()) {
+    const legacy = ensureSuccess(
+      await this.db.from("draw_push_log")
+        .select("delivered")
+        .eq("lottery_type", lotteryType)
+        .eq("issue", issue)
+        .gt("delivered", 0)
+        .limit(1),
+      "read legacy draw push log",
+    );
+    if (legacy.length) return [];
+
+    const activeDevices = ensureSuccess(
+      await this.db.from("push_devices")
+        .select("token,environment,passive_draws,lotteries")
+        .eq("disabled", false)
+        .order("token", { ascending: true }),
+      "list push devices",
+    ).filter((row) => Array.isArray(row.lotteries) && row.lotteries.length > 0);
+    if (!activeDevices.length) return [];
+
+    const existingRows = ensureSuccess(
+      await this.db.from("draw_push_deliveries")
+        .select("device_token,attempts,accepted_at,lease_until,last_error")
+        .eq("lottery_type", lotteryType)
+        .eq("issue", issue),
+      "read draw push deliveries",
+    );
+    const byToken = new Map(existingRows.map((row) => [row.device_token, row]));
+
+    const candidates = [];
+    for (const device of activeDevices) {
+      const existing = byToken.get(device.token);
+      if (existing) {
+        if (existing.accepted_at != null) continue;
+        if ((existing.attempts ?? 0) >= MAX_DELIVERY_ATTEMPTS) continue;
+        if ((existing.last_error ?? "") === "inactive_device") continue;
+        const leaseMs = existing.lease_until ? Date.parse(existing.lease_until) : Number.NEGATIVE_INFINITY;
+        if (Number.isFinite(leaseMs) && leaseMs > now) continue;
+      }
+      candidates.push({ device, existing, attempts: existing?.attempts ?? 0 });
+    }
+    candidates.sort((a, b) => (a.attempts - b.attempts) || (a.device.token < b.device.token ? -1 : a.device.token > b.device.token ? 1 : 0));
+
+    const leaseUntil = new Date(now + CLAIM_LEASE_MS).toISOString();
+    const claimed = [];
+    for (const { device, existing } of candidates.slice(0, CLAIM_BATCH_LIMIT)) {
+      if (!existing) {
+        ensureSuccess(
+          await this.db.from("draw_push_deliveries").upsert({
+            lottery_type: lotteryType,
+            issue,
+            device_token: device.token,
+            claim_id: claimId,
+            lease_until: leaseUntil,
+            attempts: 1,
+          }, { onConflict: "lottery_type,issue,device_token", ignoreDuplicates: true }),
+          "claim new draw push delivery",
+        );
+      } else {
+        const previousAttempts = existing.attempts ?? 0;
+        ensureSuccess(
+          await this.db.from("draw_push_deliveries")
+            .update({
+              claim_id: claimId,
+              lease_until: leaseUntil,
+              attempts: previousAttempts + 1,
+            })
+            .eq("lottery_type", lotteryType)
+            .eq("issue", issue)
+            .eq("device_token", device.token)
+            .eq("attempts", previousAttempts)
+            .is("accepted_at", null),
+          "claim retry draw push delivery",
+        );
+      }
+
+      const [verified] = ensureSuccess(
+        await this.db.from("draw_push_deliveries")
+          .select("claim_id,accepted_at")
+          .eq("lottery_type", lotteryType)
+          .eq("issue", issue)
+          .eq("device_token", device.token)
+          .limit(1),
+        "verify claimed draw push delivery",
+      );
+      if (verified?.claim_id === claimId && !verified.accepted_at) {
+        claimed.push({
+          token: device.token,
+          environment: device.environment,
+          passiveDraws: device.passive_draws === true,
+        });
+      }
+    }
+    return claimed;
   }
 
   async recordDelivery(lotteryType, issue, claimId, result) {
