@@ -96,10 +96,13 @@ def main() -> None:
             issues = [str(draw["issue"]) for draw in payload["draws"]]
             assert len(issues) == len(set(issues))
             assert str(bootstrap["latest"][lottery_type]["issue"]) == issues[0]
-            year_path = PUBLIC_DATA / "by-year" / lottery_type / f"{current_year}.json"
+            # 年初各彩种首次开奖日不同，首次开奖前只应有上一年的历史文件。
+            latest_year = datetime.fromisoformat(payload["draws"][0]["date"]).year
+            year_path = PUBLIC_DATA / "by-year" / lottery_type / f"{latest_year}.json"
             year_payload = load(year_path)
             assert year_payload["schema"] == "duigehao.lottery.year"
-            assert isinstance(year_payload["year"], int)
+            assert year_payload["year"] == latest_year
+            assert year_payload["draws"][0]["issue"] == payload["draws"][0]["issue"]
             assert isinstance(year_payload["earliest_year"], int)
     assert all("lottery_type" in item and "date" in item for item in calendar["entries"])
     print("V2 public data schema ok")

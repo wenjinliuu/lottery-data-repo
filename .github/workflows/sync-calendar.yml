@@ -1,0 +1,76 @@
+name: Sync draw calendar to CloudBase
+
+on:
+  workflow_dispatch:
+    inputs:
+      year:
+        description: Calendar year to add
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-lottery-public-data
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      YEAR: ${{ inputs.year }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20.19"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify committed calendar and fallback alias before writing
+        run: |
+          python -m unittest discover -s tests
+          PYTHONPATH=scripts python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from build_draw_calendar import build, verify
+          year = int(os.environ["YEAR"])
+          expected = build(year)
+          expected.pop("generated_at")
+          for prefix in ("v2", "v2/v2"):
+              calendar = json.loads(Path(f"public_data/{prefix}/calendar/{year}.json").read_text())
+              calendar.pop("generated_at")
+              assert calendar == expected, f"Rebuild {prefix} calendar for {year}"
+          assert not verify(year, expected)[1], "Calendar contradicts past draws"
+          PY
+      - run: npm --prefix cloudbase ci
+      - run: npm --prefix cloudbase test
+      - name: Insert missing calendar entries and compare database readback
+        env:
+          CLOUDBASE_ENV_ID: wenjin-cloudbase-d1empq882391ac1
+          CLOUDBASE_API_KEY: ${{ secrets.CLOUDBASE_API_KEY }}
+        run: node cloudbase/scripts/sync-calendar.mjs "$YEAR"
+      - name: Compare live app API with the published calendar
+        env:
+          LOTTERY_API_URL: https://wenjin-cloudbase-d1empq882391ac1-1311287495.ap-shanghai.app.tcloudbase.com/lottery
+          LOTTERY_READ_API_KEY: ${{ secrets.LOTTERY_READ_API_KEY }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          year = int(os.environ["YEAR"])
+          expected = json.loads(Path(f"public_data/v2/calendar/{year}.json").read_text())
+          request = Request(f"{os.environ['LOTTERY_API_URL']}/v2/calendar/{year}",
+                            headers={"X-Lottery-Api-Key": os.environ["LOTTERY_READ_API_KEY"].strip()})
+          with urlopen(request, timeout=60) as response:
+              actual = json.load(response)
+          for key in ("schema", "version", "year", "entries"):
+              assert actual[key] == expected[key], f"API mismatch: {key}"
+          print(year, "API entries verified:", len(actual["entries"]))
+          PY

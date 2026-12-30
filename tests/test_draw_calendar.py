@@ -86,5 +86,29 @@ class DrawCalendarTests(unittest.TestCase):
                          "日历文件已过期，请重新跑 scripts/build_draw_calendar.py")
 
 
+class Calendar2027Tests(unittest.TestCase):
+    def test_official_closures_and_published_calendar(self):
+        self.assertEqual(load_closures(2027), [
+            (dt.date(2027, 2, 4), dt.date(2027, 2, 13), "春节"),
+            (dt.date(2027, 10, 1), dt.date(2027, 10, 4), "国庆"),
+        ])
+        calendar = build(2027)
+        entries = calendar["entries"]
+        self.assertEqual(len(entries), 2007)
+        self.assertEqual(len({(e["date"], e["lottery_type"]) for e in entries}), 2007)
+        closed = {f"2027-02-{day:02d}" for day in range(4, 14)}
+        closed.update(f"2027-10-{day:02d}" for day in range(1, 5))
+        self.assertTrue(closed.isdisjoint(e["date"] for e in entries))
+        for key, count in dict(ssq=151, qlc=151, dlt=150, qxc=151,
+                               fc3d=351, kl8=351, pl3=351, pl5=351).items():
+            issues = [e["issue"] for e in entries if e["lottery_type"] == key]
+            self.assertEqual(issues, [format_issue(key, 2027, i) for i in range(1, count + 1)])
+        for prefix in ("v2", "v2/v2"):
+            path = ROOT / f"public_data/{prefix}/calendar/2027.json"
+            self.assertEqual(json.loads(path.read_text())["entries"], entries)
+        _, problems = verify(2027, calendar)
+        self.assertEqual(problems, [])
+
+
 if __name__ == "__main__":
     unittest.main()

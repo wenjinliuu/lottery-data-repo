@@ -30,6 +30,12 @@ README 面向外部使用者，只介绍 GitHub 镜像；项目自用云服务�
 - 首次启用/轮换密钥先构建并安装带新密钥的 App，再启用云端对应密钥。详细步骤见 [API_ACCESS_CONTROL.md](API_ACCESS_CONTROL.md)。
 - 改休市配置后重新生成受影响年份日历、跑测试和结构验证、同步兼容别名；没有权威新年度安排时不假称已确认。
 
+## 年度日历发布
+
+1. 按财政部公告更新 `config/closures.json`，执行 `python scripts/build_draw_calendar.py --year 2027`（年份换成目标年）、`python scripts/sync_legacy_mirror.py`，验证后将配置及两份日历提交到 main。
+2. 在 main 手动运行 **Sync draw calendar to CloudBase**，输入目标年份。任务核对生成结果、两条镜像路径和已有开奖，只向 `lottery_calendar` 插入缺失条目，再逐条比对数据库和 App 接口。已有期次冲突时先核实差异，禁止整库重导历史。
+3. 每日镜像任务从 CloudBase 导出日历和下一期信息。跨年时各彩种的当年历史文件从实际首期开奖后才开始生成。
+
 ## 开奖推送
 
 - TestFlight 走 APNs Production。将可用于 Production 的 APNs 密钥填入 Actions Secrets `APNS_PRODUCTION_KEY_ID` 和 `APNS_PRODUCTION_KEY_P8`（.p8 的单行 Base64）。现有 `APNS_KEY_ID` 和 `APNS_KEY_P8` 供 Sandbox 使用。旧版可同时用于两个环境的密钥仍兼容。Apple 返回 `BadEnvironmentKeyInToken` 时核对密钥的 APNs 环境。
