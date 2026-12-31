@@ -48,6 +48,12 @@ README 面向外部使用者，只介绍 GitHub 镜像；项目自用云服务�
 4. 需要人工维护时按财政部公告更新配置，运行 `python scripts/build_draw_calendar.py --year 2027`（替换为目标年份）、`python scripts/sync_legacy_mirror.py` 和只读自检，提交到 main 后再按指定年份补同步。禁止整库重导历史。
 5. 每日镜像任务从 CloudBase 导出日历和下一期信息。跨年时各彩种的当年历史文件从实际首期开奖后才开始生成。
 
+## 开奖日历异常提醒
+
+- **Calendar alerts** 监听 main 的日历预测和正式同步任务，包括定时和手动运行。任务失败、超时或被取消时，GitHub Actions 会创建 Issue，指派并提及仓库所有者。提醒只写失败环节、运行状态和链接，不复制日志或错误原文。
+- 正常等待公告不提醒。12 月 28 日起仍无公告，或抓取、解析、发布、云端同步和接口验收报错，按失败处理。正式同步、预测和指定年份的手动补同步分别跟踪。持续失败只更新已有机器人 Issue 的正文，恢复后自动关单。未发现公告而跳过同步的运行不会关闭正式发布告警。
+- 通知渠道由 GitHub 个人设置控制。任务被禁用或根本未启动时没有完成事件，本提醒也不会运行。排查时在 Actions 查看 **Calendar alerts** 以及上游任务。
+
 ## 开奖推送
 
 - TestFlight 走 APNs Production。将可用于 Production 的 APNs 密钥填入 Actions Secrets `APNS_PRODUCTION_KEY_ID` 和 `APNS_PRODUCTION_KEY_P8`（.p8 的单行 Base64）。现有 `APNS_KEY_ID` 和 `APNS_KEY_P8` 供 Sandbox 使用。旧版可同时用于两个环境的密钥仍兼容。Apple 返回 `BadEnvironmentKeyInToken` 时核对密钥的 APNs 环境。

@@ -1,4 +1,5 @@
 name: Sync draw calendar to CloudBase
+run-name: ${{ inputs.year && format('Resync calendar {0}', inputs.year) || 'Sync draw calendar to CloudBase' }}
 
 on:
   workflow_dispatch:
