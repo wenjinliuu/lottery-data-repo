@@ -4,12 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       year:
-        description: Calendar year to add
-        required: true
+        description: "Leave empty for MOF discovery, or enter an existing confirmed year to resync"
+        required: false
         type: string
 
+  schedule:
+    # 17:47 Asia/Shanghai. January retries the year that just started.
+    - cron: "47 9 * 11,12 *"
+    - cron: "47 9 1-14 1 *"
+
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: update-lottery-public-data
@@ -20,30 +25,55 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      YEAR: ${{ inputs.year }}
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
+          ref: main
       - uses: actions/setup-node@v4
         with:
           node-version: "20.19"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Verify committed calendar and fallback alias before writing
+      - name: Discover and validate official notice or select confirmed calendar
+        env:
+          REQUESTED_YEAR: ${{ inputs.year }}
+        run: |
+          set -o pipefail
+          args=()
+          if [[ -n "$REQUESTED_YEAR" ]]; then args=(--year "$REQUESTED_YEAR"); fi
+          python scripts/mof_calendar.py "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check both mirrors, real draws and SDK contracts
+        if: env.CALENDAR_YEAR != ''
         run: |
           python -m unittest discover -s tests
-          python scripts/build_draw_calendar.py --check --year "$YEAR"
-      - run: npm --prefix cloudbase ci
-      - run: npm --prefix cloudbase test
-      - name: Insert missing calendar entries and compare database readback
+          python scripts/build_draw_calendar.py --check --year "$CALENDAR_YEAR"
+          python scripts/validate_public_data.py
+          npm --prefix cloudbase ci
+          npm --prefix cloudbase test
+      - name: Check CloudBase for conflicting issues before publishing
+        if: env.CALENDAR_YEAR != ''
         env:
           CLOUDBASE_ENV_ID: wenjin-cloudbase-d1empq882391ac1
           CLOUDBASE_API_KEY: ${{ secrets.CLOUDBASE_API_KEY }}
-        run: node cloudbase/scripts/sync-calendar.mjs "$YEAR"
+        run: node cloudbase/scripts/sync-calendar.mjs "$CALENDAR_YEAR" --preflight
+      - name: Publish only the verified closures and two calendar paths
+        if: env.CALENDAR_YEAR != ''
+        run: |
+          git add -- config/closures.json "public_data/v2/calendar/$CALENDAR_YEAR.json" "public_data/v2/v2/calendar/$CALENDAR_YEAR.json"
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Publish $CALENDAR_YEAR lottery calendar from Ministry of Finance notice"
+          git push origin HEAD:main
+      - name: Insert missing calendar entries and compare database readback
+        if: env.CALENDAR_YEAR != ''
+        env:
+          CLOUDBASE_ENV_ID: wenjin-cloudbase-d1empq882391ac1
+          CLOUDBASE_API_KEY: ${{ secrets.CLOUDBASE_API_KEY }}
+        run: node cloudbase/scripts/sync-calendar.mjs "$CALENDAR_YEAR"
       - name: Compare live app API with the published calendar
+        if: env.CALENDAR_YEAR != ''
         env:
           LOTTERY_API_URL: https://wenjin-cloudbase-d1empq882391ac1-1311287495.ap-shanghai.app.tcloudbase.com/lottery
           LOTTERY_READ_API_KEY: ${{ secrets.LOTTERY_READ_API_KEY }}
@@ -52,7 +82,7 @@ jobs:
           import json, os
           from pathlib import Path
           from urllib.request import Request, urlopen
-          year = int(os.environ["YEAR"])
+          year = int(os.environ["CALENDAR_YEAR"])
           expected = json.loads(Path(f"public_data/v2/calendar/{year}.json").read_text())
           request = Request(f"{os.environ['LOTTERY_API_URL']}/v2/calendar/{year}",
                             headers={"X-Lottery-Api-Key": os.environ["LOTTERY_READ_API_KEY"].strip()})

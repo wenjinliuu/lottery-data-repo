@@ -29,7 +29,7 @@ export function missingCalendarRows({ year, entries }, existing) {
   }));
 }
 
-async function syncCalendar(year) {
+async function syncCalendar(year, preflight) {
   assert.ok(process.env.CLOUDBASE_API_KEY && process.env.CLOUDBASE_ENV_ID);
   const file = new URL("../../public_data/v2/calendar/" + year + ".json", import.meta.url);
   const calendar = JSON.parse(await readFile(file, "utf8"));
@@ -39,6 +39,7 @@ async function syncCalendar(year) {
   const before = await service.calendar(year);
   const rows = missingCalendarRows(calendar, before.entries);
   console.log({ year, existing: before.entries.length, missing: rows.length });
+  if (preflight) return;
   if (rows.length) {
     // One insert keeps the year's new rows in a single PostgreSQL transaction.
     const { error } = await db.from("lottery_calendar").insert(rows);
@@ -50,5 +51,7 @@ async function syncCalendar(year) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await syncCalendar(Number(process.argv[2]));
+  const mode = process.argv[3];
+  assert.ok(mode === undefined || mode === "--preflight", "Unknown calendar sync mode");
+  await syncCalendar(Number(process.argv[2]), mode === "--preflight");
 }

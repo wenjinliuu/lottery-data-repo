@@ -42,9 +42,11 @@ README 面向外部使用者，只介绍 GitHub 镜像；项目自用云服务�
 - 只读自检用 `python scripts/build_draw_calendar.py --check`，默认遍历全部配置年份，也可加 `--year 2027`。生成和验收默认按北京时间选取当年，线上只读工作流按目标年镜像逐条核对。
 - 春节和国庆均以财政部当年公告为准。近年春节有初一前 3 天至初七、初一前 2 天至初八两种排法。国庆也有过 7 天的安排。不得把历史规律当作已确认的休市配置。每段都要记录来源、首尾日期和含首尾的天数，核实后设 `verified: true`。
 
-1. 按财政部公告更新 `config/closures.json`，执行 `python scripts/build_draw_calendar.py --year 2027`（年份换成目标年）、`python scripts/sync_legacy_mirror.py`，验证后将配置及两份日历提交到 main。
-2. 在 main 手动运行 **Sync draw calendar to CloudBase**，输入目标年份。任务核对生成结果、两条镜像路径和已有开奖，只向 `lottery_calendar` 插入缺失条目，再逐条比对数据库和 App 接口。已有期次冲突时先核实差异，禁止整库重导历史。
-3. 每日镜像任务从 CloudBase 导出日历和下一期信息。跨年时各彩种的当年历史文件从实际首期开奖后才开始生成。
+1. **Sync draw calendar to CloudBase** 在北京时间 11、12 月和次年 1 月 1–14 日每天 17:47 查财政部综合司、财政部公告和政府信息公开栏目。排队可能延迟。11、12 月处理下一年，1 月继续处理刚开始的年份。手动运行时留空年份走同一流程，填写年份只补同步仓库已有的正式日历。
+2. `python scripts/mof_calendar.py` 按标题查找年度公告，核对财政部文号、目标年份、两个完整的全天区间及含首尾的天数。只在新年份写入 `config/closures.json` 和两条日历路径。尚未发现公告时跳过。12 月 28 日起仍未找到公告、检测到调整公告、正文格式变化或多份内容冲突时，任务报错，核实原文后再处理。
+3. CI 运行测试并预查数据库冲突，再提交配置和两份镜像，最后只向 `lottery_calendar` 补齐缺失期次，逐条核对数据库和 App 接口。已发布日期不一致时停止，不自动替换历史期次。GitHub 提交后云端失败可在下一次运行继续，也可以手动重跑。
+4. 需要人工维护时按财政部公告更新配置，运行 `python scripts/build_draw_calendar.py --year 2027`（替换为目标年份）、`python scripts/sync_legacy_mirror.py` 和只读自检，提交到 main 后再按指定年份补同步。禁止整库重导历史。
+5. 每日镜像任务从 CloudBase 导出日历和下一期信息。跨年时各彩种的当年历史文件从实际首期开奖后才开始生成。
 
 ## 开奖推送
 
