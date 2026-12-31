@@ -6,11 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       year:
-        description: "Calendar year"
-        default: "2026"
+        description: "Calendar year (default: current year in Beijing)"
       expected_count:
-        description: "Expected entry count (empty to skip)"
-        default: "2006"
+        description: "Optional additional expected count"
   push:
     paths:
       - ".github/workflows/check-calendar-api.yml"
@@ -23,11 +21,20 @@ jobs:
     runs-on: ubuntu-latest
     env:
       LOTTERY_API_URL: https://wenjin-cloudbase-d1empq882391ac1-1311287495.ap-shanghai.app.tcloudbase.com/lottery
-      YEAR: ${{ inputs.year || '2026' }}
-      EXPECTED_COUNT: ${{ github.event_name == 'push' && '2006' || inputs.expected_count }}
-      LOTTERY_READ_API_KEY: ${{ secrets.LOTTERY_READ_API_KEY }}
+      YEAR: ${{ inputs.year }}
+      EXPECTED_COUNT: ${{ inputs.expected_count }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve calendar year
+        run: |
+          year="${YEAR:-$(TZ=Asia/Shanghai date +%Y)}"
+          [[ "$year" =~ ^[0-9]{4}$ && -f "public_data/v2/calendar/$year.json" ]]
+          echo "YEAR=$year" >> "$GITHUB_ENV"
       - name: Fetch calendar
+        env:
+          LOTTERY_READ_API_KEY: ${{ secrets.LOTTERY_READ_API_KEY }}
         run: |
           read_key="$(node -e 'process.stdout.write((process.env.LOTTERY_READ_API_KEY || "").trim())')"
           curl --fail --show-error --silent \
@@ -41,7 +48,12 @@ jobs:
           node -e '
             const fs = require("fs");
             const { YEAR, EXPECTED_COUNT, GITHUB_STEP_SUMMARY } = process.env;
-            const entries = JSON.parse(fs.readFileSync("calendar.json", "utf8")).entries ?? [];
+            const calendar = JSON.parse(fs.readFileSync("calendar.json", "utf8"));
+            const expected = JSON.parse(fs.readFileSync(`public_data/v2/calendar/${YEAR}.json`, "utf8"));
+            for (const field of ["schema", "year", "version", "entries"]) {
+              require("node:assert/strict").deepEqual(calendar[field], expected[field], `API mismatch: ${field}`);
+            }
+            const entries = calendar.entries;
             const keys = new Set(entries.map((entry) => `${entry.date}|${entry.lottery_type}`));
             const first = entries[0]?.date;
             const last = entries.at(-1)?.date;

@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from build_draw_calendar import build, format_issue, load_closures, verify  # noqa: E402
+from build_draw_calendar import CLOSURES, build, check_published, format_issue, load_closures, verify  # noqa: E402
 
 
 class DrawCalendarTests(unittest.TestCase):
@@ -77,13 +77,12 @@ class DrawCalendarTests(unittest.TestCase):
                              days_in_year - closed_days,
                              f"{key} 的期数和「全年天数 - 休市天数」对不上")
 
-    def test_written_file_is_current(self):
-        """仓库里已经写出的日历文件必须和当前规则生成的一致。"""
-        path = ROOT / f"public_data/v2/calendar/{self.year}.json"
-        self.assertTrue(path.exists(), "缺少已生成的日历文件")
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["entries"], self.payload["entries"],
-                         "日历文件已过期，请重新跑 scripts/build_draw_calendar.py")
+    def test_all_configured_years_are_published(self):
+        years = json.loads(CLOSURES.read_text(encoding="utf-8"))["years"]
+        for year in years:
+            with self.subTest(year=year):
+                total, _ = check_published(int(year))
+                self.assertGreater(total, 0)
 
 
 class Calendar2027Tests(unittest.TestCase):
@@ -103,11 +102,6 @@ class Calendar2027Tests(unittest.TestCase):
                                fc3d=351, kl8=351, pl3=351, pl5=351).items():
             issues = [e["issue"] for e in entries if e["lottery_type"] == key]
             self.assertEqual(issues, [format_issue(key, 2027, i) for i in range(1, count + 1)])
-        for prefix in ("v2", "v2/v2"):
-            path = ROOT / f"public_data/{prefix}/calendar/2027.json"
-            self.assertEqual(json.loads(path.read_text())["entries"], entries)
-        _, problems = verify(2027, calendar)
-        self.assertEqual(problems, [])
 
 
 if __name__ == "__main__":

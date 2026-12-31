@@ -4,7 +4,7 @@
 客户端原来只能靠 API 返回的 `next_issue` 拿到下一期，跨期或补录旧票时无从选起。
 这个脚本把一整年的期次一次性算出来，写进 `public_data/v2/calendar/{year}.json`。
 
-推演规则（已用 2026 年 746 期真实数据全量验证，零不符）：
+推演规则（每次生成时与已收录的当年开奖逐条比对）：
 
 1. 每个彩种有固定的开奖星期（`config/lotteries.json` 的 `draw_weekdays`，0 = 周日）。
 2. 期号每年从 001 重新开始，按开奖日顺序递增。
@@ -20,6 +20,7 @@ import datetime as dt
 import json
 from pathlib import Path
 
+BEIJING = dt.timezone(dt.timedelta(hours=8))
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "config/lotteries.json"
 CLOSURES = ROOT / "config/closures.json"
@@ -32,24 +33,19 @@ WIDE_ISSUE = {"ssq", "fc3d", "qlc", "kl8"}
 def load_closures(year):
     data = json.loads(CLOSURES.read_text(encoding="utf-8"))
     items = data.get("years", {}).get(str(year), [])
-    # 任何一年都至少有国庆那 4 天。一条都没有，只可能是这一年的休市日还没填，
-    # 而不是「这年不休市」。这时候脚本要是照常跑完，会安安静静地多发十几期
-    # 期号，而且全年往后的期号全部错位 —— 所以这里必须硬失败。
-    if not items:
-        raise SystemExit(
-            f"closures.json 里没有 {year} 年的休市日。\n"
-            f"请先在 config/closures.json 的 years.{year} 下补上：\n"
-            f"  · 春节：财政部每年 12 月公布次年安排后手工填（约 10 天，日期不固定）\n"
-            f"  · 国庆：固定 {year}-10-01 至 {year}-10-04\n"
-            f"填完再重新运行本脚本。"
-        )
+    # 少填一个休市段就会导致后续期号错位，不能按默认天数补齐。
+    ids = [item["id"] for item in items]
+    if not {"spring_festival", "national_day"}.issubset(ids) or len(ids) != len(set(ids)):
+        raise SystemExit(f"{year} 年休市配置缺失或重复，请核实财政部年度公告")
     spans = []
     for item in items:
-        spans.append((
-            dt.date.fromisoformat(item["start"]),
-            dt.date.fromisoformat(item["end"]),
-            item.get("name", ""),
-        ))
+        start = dt.date.fromisoformat(item["start"])
+        end = dt.date.fromisoformat(item["end"])
+        if (item.get("verified") is not True or start.year != year or end.year != year
+                or end < start or (end - start).days + 1 != item["days"]
+                or any(start <= b and end >= a for a, b, _ in spans)):
+            raise SystemExit(f"{year} 年休市配置未经确认或区间有误：{item['id']}")
+        spans.append((start, end, item["name"]))
     return spans
 
 
@@ -90,9 +86,7 @@ def build(year):
         "schema": "duigehao.lottery.calendar",
         "version": 2,
         "year": year,
-        "generated_at": dt.datetime.now(
-            dt.timezone(dt.timedelta(hours=8))
-        ).isoformat(timespec="seconds"),
+        "generated_at": dt.datetime.now(BEIJING).isoformat(timespec="seconds"),
         "entries": entries,
     }
 
@@ -109,11 +103,12 @@ def verify(year, payload):
         if not path.exists():
             continue
         real = json.loads(path.read_text(encoding="utf-8"))
-        rows = real.get("draws", real if isinstance(real, list) else [])
+        rows = real if isinstance(real, list) else real["draws"]
         table = {item["date"]: item["issue"] for item in entries}
         for row in rows:
             date, issue = row.get("date"), str(row.get("issue") or "")
             if not date or not issue:
+                problems.append(f"{key} {year} 年开奖记录缺少日期或期号")
                 continue
             checked += 1
             if table.get(date) != issue:
@@ -121,15 +116,61 @@ def verify(year, payload):
     return checked, problems
 
 
+def check_published(year):
+    """逐条核对两条镜像路径和已收录开奖，忽略每次导出产生的时间戳。"""
+    expected = build(year)
+    checked, problems = verify(year, expected)
+    if problems:
+        raise ValueError(f"{year} 年 {len(problems)} 处开奖不符，首处为 {problems[0]}")
+    for prefix in ("v2", "v2/v2"):
+        path = ROOT / f"public_data/{prefix}/calendar/{year}.json"
+        actual = json.loads(path.read_text(encoding="utf-8"))
+        for key, value in expected.items():
+            if key != "generated_at" and actual.get(key) != value:
+                raise ValueError(f"{path} 的 {key} 与生成结果不一致")
+        if not actual.get("generated_at"):
+            raise ValueError(f"{path} 缺少 generated_at")
+    return len(expected["entries"]), checked
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--year", type=int, default=dt.date.today().year)
-    parser.add_argument("--no-verify", action="store_true")
+    parser.add_argument("--year", type=int)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--no-verify", action="store_true")
+    mode.add_argument("--check", action="store_true", help="只读核对指定年，省略年份时检查所有配置年份")
     args = parser.parse_args()
 
-    payload = build(args.year)
+    if args.check:
+        if args.year is None:
+            config = json.loads(CLOSURES.read_text(encoding="utf-8"))
+            years = sorted(map(int, config["years"]))
+        else:
+            years = [args.year]
+        if not years:
+            raise SystemExit("没有已配置的年份")
+        for year in years:
+            total, checked = check_published(year)
+            result = f"已比对 {checked} 期实际开奖" if checked else "暂无实际开奖可比对"
+            print(f"{year} 年两份日历一致，共 {total} 期，{result}")
+        raise SystemExit(0)
+
+    year = args.year if args.year is not None else dt.datetime.now(BEIJING).year
+    payload = build(year)
+    if not args.no_verify:
+        checked, problems = verify(year, payload)
+        if problems:
+            print(f"⚠ 与真实数据比对 {checked} 期，发现 {len(problems)} 处不符：")
+            for line in problems[:20]:
+                print("   ", line)
+            raise SystemExit(1)
+        if checked:
+            print(f"✓ 与真实数据比对 {checked} 期，全部一致")
+        else:
+            print(f"{year} 年暂无实际开奖可比对。")
+
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    target = OUT_DIR / f"{args.year}.json"
+    target = OUT_DIR / f"{year}.json"
     target.write_text(
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
         encoding="utf-8",
@@ -138,12 +179,3 @@ if __name__ == "__main__":
     total = len(payload["entries"])
     lottery_count = len({item["lottery_type"] for item in payload["entries"]})
     print(f"已写出 {target}（{lottery_count} 个彩种，共 {total} 期）")
-
-    if not args.no_verify:
-        checked, problems = verify(args.year, payload)
-        if problems:
-            print(f"⚠ 与真实数据比对 {checked} 期，发现 {len(problems)} 处不符：")
-            for line in problems[:20]:
-                print("   ", line)
-            raise SystemExit(1)
-        print(f"✓ 与真实数据比对 {checked} 期，全部一致")

@@ -5,6 +5,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from build_draw_calendar import BEIJING, build
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_DATA = ROOT / "public_data" / "v2"
@@ -52,7 +54,7 @@ def load(path: Path) -> dict:
 def main() -> None:
     index = load(PUBLIC_DATA / "index.json")
     bootstrap = load(PUBLIC_DATA / "bootstrap.json")
-    current_year = datetime.now().year
+    current_year = datetime.now(BEIJING).year
     calendar = load(PUBLIC_DATA / "calendar" / f"{current_year}.json")
     assert index["schema"] == "duigehao.lottery.index"
     assert index["version"] == 2
@@ -60,6 +62,8 @@ def main() -> None:
     assert bootstrap["version"] == 2
     assert calendar["schema"] == "duigehao.lottery.calendar"
     assert calendar["version"] == 2
+    assert calendar["year"] == current_year
+    assert calendar["entries"] == build(current_year)["entries"], "年度日历与休市配置不符"
     assert isinstance(bootstrap.get("latest"), dict)
     assert isinstance(bootstrap.get("schedule"), dict)
     for lottery_type, weekdays in EXPECTED_WEEKDAYS.items():

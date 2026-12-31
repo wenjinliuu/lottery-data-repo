@@ -35,19 +35,7 @@ jobs:
       - name: Verify committed calendar and fallback alias before writing
         run: |
           python -m unittest discover -s tests
-          PYTHONPATH=scripts python - <<'PY'
-          import json, os
-          from pathlib import Path
-          from build_draw_calendar import build, verify
-          year = int(os.environ["YEAR"])
-          expected = build(year)
-          expected.pop("generated_at")
-          for prefix in ("v2", "v2/v2"):
-              calendar = json.loads(Path(f"public_data/{prefix}/calendar/{year}.json").read_text())
-              calendar.pop("generated_at")
-              assert calendar == expected, f"Rebuild {prefix} calendar for {year}"
-          assert not verify(year, expected)[1], "Calendar contradicts past draws"
-          PY
+          python scripts/build_draw_calendar.py --check --year "$YEAR"
       - run: npm --prefix cloudbase ci
       - run: npm --prefix cloudbase test
       - name: Insert missing calendar entries and compare database readback
