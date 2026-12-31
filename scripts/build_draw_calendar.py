@@ -57,10 +57,9 @@ def format_issue(key, year, seq):
     return f"{year}{seq:03d}" if key in WIDE_ISSUE else f"{year % 100:02d}{seq:03d}"
 
 
-def build(year):
+def draw_entries(year, spans):
+    """共用排期算法，正式日历和预测各自提供休市区间。"""
     lotteries = json.loads(CONFIG.read_text(encoding="utf-8"))["lotteries"]
-    spans = load_closures(year)
-
     entries = []
     for key, conf in lotteries.items():
         weekdays = set(conf["draw_weekdays"])
@@ -82,6 +81,11 @@ def build(year):
             day += dt.timedelta(days=1)
     entries.sort(key=lambda item: (item["date"], item["lottery_type"]))
 
+    return entries
+
+
+def build(year):
+    entries = draw_entries(year, load_closures(year))
     return {
         "schema": "duigehao.lottery.calendar",
         "version": 2,
