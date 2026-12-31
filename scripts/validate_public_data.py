@@ -5,7 +5,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from build_draw_calendar import BEIJING, build
+from build_draw_calendar import BEIJING, build, safety_window_active, safety_window_entries
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,19 +51,28 @@ def load(path: Path) -> dict:
         return json.load(handle)
 
 
+def validate_calendar(calendar: dict, current_year: int, today) -> None:
+    assert calendar["schema"] == "duigehao.lottery.calendar"
+    assert calendar["version"] == 2
+    assert calendar["year"] == current_year
+    if safety_window_active(current_year, today):
+        assert calendar["entries"] == safety_window_entries(current_year), "安全期日历与 01-01 至 01-15 规则不符"
+    else:
+        assert calendar["entries"] == build(current_year)["entries"], "年度日历与休市配置不符"
+    assert all("lottery_type" in item and "date" in item for item in calendar["entries"])
+
+
 def main() -> None:
     index = load(PUBLIC_DATA / "index.json")
     bootstrap = load(PUBLIC_DATA / "bootstrap.json")
-    current_year = datetime.now(BEIJING).year
+    today = datetime.now(BEIJING).date()
+    current_year = today.year
     calendar = load(PUBLIC_DATA / "calendar" / f"{current_year}.json")
     assert index["schema"] == "duigehao.lottery.index"
     assert index["version"] == 2
     assert bootstrap["schema"] == "duigehao.lottery.bootstrap"
     assert bootstrap["version"] == 2
-    assert calendar["schema"] == "duigehao.lottery.calendar"
-    assert calendar["version"] == 2
-    assert calendar["year"] == current_year
-    assert calendar["entries"] == build(current_year)["entries"], "年度日历与休市配置不符"
+    validate_calendar(calendar, current_year, today)
     assert isinstance(bootstrap.get("latest"), dict)
     assert isinstance(bootstrap.get("schedule"), dict)
     for lottery_type, weekdays in EXPECTED_WEEKDAYS.items():
@@ -108,7 +117,6 @@ def main() -> None:
             assert year_payload["year"] == latest_year
             assert year_payload["draws"][0]["issue"] == payload["draws"][0]["issue"]
             assert isinstance(year_payload["earliest_year"], int)
-    assert all("lottery_type" in item and "date" in item for item in calendar["entries"])
     print("V2 public data schema ok")
 
 

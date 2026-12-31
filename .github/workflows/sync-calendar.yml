@@ -96,10 +96,79 @@ jobs:
           print(year, "API entries verified:", len(actual["entries"]))
           PY
 
-  forecast:
+  safety_window:
     needs: sync
-    # Keep the failed sync visible to Calendar alerts, even if the forecast succeeds.
+    # Only runs when MOF notice discovery fails for an unconfirmed year.
+    # Publishes Jan 1–15 ONLY so New Year draws/pushes never stall before Spring Festival.
+    # Never touches config/closures.json and never runs once the year is confirmed.
     if: failure() && needs.sync.outputs.fallback_year != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TARGET_YEAR: ${{ needs.sync.outputs.fallback_year }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20.19"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Generate pre-Spring-Festival safety window (Jan 1–15)
+        run: |
+          set -o pipefail
+          python scripts/build_draw_calendar.py --safety-window --year "$TARGET_YEAR" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Test calendar rules and safety window
+        run: |
+          python -m unittest discover -s tests
+          npm --prefix cloudbase ci
+          npm --prefix cloudbase test
+      - name: Check CloudBase for conflicting issues before safety-window sync
+        env:
+          CLOUDBASE_ENV_ID: wenjin-cloudbase-d1empq882391ac1
+          CLOUDBASE_API_KEY: ${{ secrets.CLOUDBASE_API_KEY }}
+        run: node cloudbase/scripts/sync-calendar.mjs "$TARGET_YEAR" --preflight --source pre_spring_safety_window
+      - name: Publish only the safety-window calendar mirrors
+        run: |
+          git diff --exit-code -- config/closures.json
+          git add -- "public_data/v2/calendar/$TARGET_YEAR.json" "public_data/v2/v2/calendar/$TARGET_YEAR.json"
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Publish $TARGET_YEAR pre-Spring-Festival safety-window calendar (Jan 1-15)"
+          git push origin HEAD:main
+      - name: Insert safety-window calendar entries into CloudBase
+        env:
+          CLOUDBASE_ENV_ID: wenjin-cloudbase-d1empq882391ac1
+          CLOUDBASE_API_KEY: ${{ secrets.CLOUDBASE_API_KEY }}
+        run: node cloudbase/scripts/sync-calendar.mjs "$TARGET_YEAR" --source pre_spring_safety_window
+      - name: Verify live app API matches safety-window calendar
+        env:
+          LOTTERY_API_URL: https://wenjin-cloudbase-d1empq882391ac1-1311287495.ap-shanghai.app.tcloudbase.com/lottery
+          LOTTERY_READ_API_KEY: ${{ secrets.LOTTERY_READ_API_KEY }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          year = int(os.environ["TARGET_YEAR"])
+          expected = json.loads(Path(f"public_data/v2/calendar/{year}.json").read_text())
+          request = Request(f"{os.environ['LOTTERY_API_URL']}/v2/calendar/{year}",
+                            headers={"X-Lottery-Api-Key": os.environ["LOTTERY_READ_API_KEY"].strip()})
+          with urlopen(request, timeout=60) as response:
+              actual = json.load(response)
+          for key in ("schema", "version", "year", "entries"):
+              assert actual[key] == expected[key], f"API mismatch: {key}"
+          print(year, "safety-window API entries verified:", len(actual["entries"]))
+          PY
+
+  forecast:
+    needs: [sync, safety_window]
+    # Run after safety_window to avoid git push races; still run if safety_window fails.
+    # Keep the failed sync visible to Calendar alerts, even if fallbacks succeed.
+    if: failure() && !cancelled() && needs.sync.result == 'failure' && needs.sync.outputs.fallback_year != ''
     uses: ./.github/workflows/forecast-draw-calendar.yml
     with:
       year: ${{ needs.sync.outputs.fallback_year }}

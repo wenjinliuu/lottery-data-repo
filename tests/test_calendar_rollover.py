@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import build_draw_calendar as calendar
+import validate_public_data as validator
 
 
 class RolloverTests(unittest.TestCase):
@@ -64,3 +65,70 @@ class RolloverTests(unittest.TestCase):
                 source.read_text.return_value = json.dumps({"years": {"2027": items}})
                 with self.assertRaises(SystemExit):
                     calendar.build(2027)
+
+    def test_safety_window_matches_official_prefix_and_deactivates_once_confirmed(self):
+        # 2026、2027 正式日历中 1 月 1–15 日必须与安全期逐条一致
+        for year in (2026, 2027):
+            safe = calendar.safety_window_entries(year)
+            official = calendar.build(year)["entries"]
+            self.assertEqual(official[:len(safe)], safe)
+            self.assertEqual(safe[0]["date"], f"{year}-01-01")
+            self.assertLessEqual(safe[-1]["date"], f"{year}-01-15")
+            # 已配置正式年份时，安全期彻底失效
+            self.assertFalse(calendar.safety_window_active(year, dt.date(year, 1, 1)))
+            self.assertFalse(calendar.safety_window_active(year, dt.date(year, 1, 15)))
+            with self.assertRaisesRegex(ValueError, "不再生效"):
+                calendar.write_safety_window(year)
+
+    def test_safety_window_write_idempotency_boundaries_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "closures.json"
+            config.write_text('{"years":{}}', encoding="utf-8")
+            with patch.multiple(calendar, ROOT=root, CLOSURES=config):
+                count, changed, checked = calendar.write_safety_window(2028)
+                self.assertGreater(count, 0)
+                self.assertTrue(changed)
+                self.assertEqual(checked, 0)
+                v2_path = root / "public_data/v2/calendar/2028.json"
+                legacy_path = root / "public_data/v2/v2/calendar/2028.json"
+                first_bytes = v2_path.read_bytes()
+                self.assertEqual(legacy_path.read_bytes(), first_bytes)
+                # 重复运行不改写时间戳，避免产生无意义提交
+                self.assertEqual(calendar.write_safety_window(2028), (count, False, 0))
+                self.assertEqual(v2_path.read_bytes(), first_bytes)
+
+                # 安全期时间窗边界：仅 1 月 1–15 日激活，12 月 31 日与 1 月 16 日均不激活
+                self.assertFalse(calendar.safety_window_active(2028, dt.date(2027, 12, 31)))
+                self.assertTrue(calendar.safety_window_active(2028, dt.date(2028, 1, 1)))
+                self.assertTrue(calendar.safety_window_active(2028, dt.date(2028, 1, 15)))
+                self.assertFalse(calendar.safety_window_active(2028, dt.date(2028, 1, 16)))
+
+                # validate_public_data 在 1 月 1–15 日放行有效安全期，超期或被篡改则失败
+                payload = json.loads(v2_path.read_text(encoding="utf-8"))
+                validator.validate_calendar(payload, 2028, dt.date(2028, 1, 2))
+                validator.validate_calendar(payload, 2028, dt.date(2028, 1, 15))
+                with self.assertRaises(AssertionError):
+                    validator.validate_calendar({**payload, "entries": payload["entries"][:-1]}, 2028, dt.date(2028, 1, 2))
+                with self.assertRaises(SystemExit):
+                    validator.validate_calendar(payload, 2028, dt.date(2028, 1, 16))
+
+                # 拒绝覆盖非安全期文件
+                v2_path.write_text(json.dumps({**payload, "entries": payload["entries"][:-1]}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "拒绝覆盖"):
+                    calendar.write_safety_window(2028)
+
+                # 恢复有效安全期，测试日常镜像 preserve_safety_window 在 1 月 1–15 日与超期后的行为
+                v2_path.write_bytes(first_bytes)
+                with patch.object(calendar, "OUT_DIR", root / "public_data/v2/calendar"):
+                    self.assertEqual(calendar.preserve_safety_window(2028, dt.date(2028, 1, 2)), (count, 0))
+                    # 超过 1 月 15 日不再保留，交由常规 build 强制报错
+                    self.assertIsNone(calendar.preserve_safety_window(2028, dt.date(2028, 1, 16)))
+                    # 若已有实际开奖记录，安全期同样校验期号一致
+                    by_year = root / "public_data/v2/by-year/fc3d/2028.json"
+                    by_year.parent.mkdir(parents=True)
+                    by_year.write_text(json.dumps({"draws": [{"date": "2028-01-01", "issue": "2028001"}]}), encoding="utf-8")
+                    self.assertEqual(calendar.preserve_safety_window(2028, dt.date(2028, 1, 2)), (count, 1))
+                    by_year.write_text(json.dumps({"draws": [{"date": "2028-01-01", "issue": "2028999"}]}), encoding="utf-8")
+                    with self.assertRaises(SystemExit):
+                        calendar.preserve_safety_window(2028, dt.date(2028, 1, 2))

@@ -59,7 +59,7 @@ jobs:
         run: npm run export:public
 
       - name: Build draw calendar
-        run: python scripts/build_draw_calendar.py
+        run: python scripts/build_draw_calendar.py --allow-safety-window
 
       - name: Refresh previous iOS fallback URL aliases
         run: python scripts/sync_legacy_mirror.py

@@ -129,3 +129,36 @@ class NoticeTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 mof.run(dt.date(2027, 1, 1), 2099)
             fetch.assert_not_called()
+
+    def test_official_notice_seamlessly_replaces_safety_window_and_deactivates_it(self):
+        pages = dict(zip(mof.LISTS, [LIST, LIST.replace(LINK, URL), OTHER]))
+        pages[URL] = PAGE
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mof, "fetch", side_effect=pages.__getitem__):
+            root = Path(tmp)
+            config = root / "closures.json"
+            config.write_text('{"years":{}}', encoding="utf-8")
+            with patch.multiple(mof.calendar, ROOT=root, CLOSURES=config):
+                safe_count, changed, _ = mof.calendar.write_safety_window(2027)
+                self.assertTrue(changed)
+                self.assertLess(safe_count, 200)
+                # 正式公告到达后自动替换安全期双镜像为全年 2007 期
+                self.assertEqual(mof.run(dt.date(2027, 1, 3)), 2027)
+                self.assertEqual(mof.calendar.check_published(2027), (2007, 0))
+                # 正式发布后，安全期彻底失效
+                self.assertFalse(mof.calendar.safety_window_active(2027, dt.date(2027, 1, 3)))
+                with self.assertRaisesRegex(ValueError, "不再生效"):
+                    mof.calendar.write_safety_window(2027)
+
+    def test_official_publish_still_rejects_unknown_unconfigured_calendar(self):
+        pages = dict(zip(mof.LISTS, [LIST, LIST.replace(LINK, URL), OTHER]))
+        pages[URL] = PAGE
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mof, "fetch", side_effect=pages.__getitem__):
+            root = Path(tmp)
+            config = root / "closures.json"
+            config.write_text('{"years":{}}', encoding="utf-8")
+            bogus = root / "public_data/v2/calendar/2027.json"
+            bogus.parent.mkdir(parents=True)
+            bogus.write_text('{"schema":"duigehao.lottery.calendar","version":2,"year":2027,"generated_at":"2027-01-01","entries":[]}', encoding="utf-8")
+            with patch.multiple(mof.calendar, ROOT=root, CLOSURES=config):
+                with self.assertRaisesRegex(ValueError, "未纳入休市配置"):
+                    mof.run(dt.date(2027, 1, 3))

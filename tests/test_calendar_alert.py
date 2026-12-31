@@ -44,7 +44,7 @@ class AlertTests(unittest.TestCase):
         body = self.issues[0]["body"]
         self.assertIn("@maintainer", body)
         self.assertIn("财政部公告", body)
-        self.assertIn("未发布正式日历", body)
+        self.assertIn("未发布正式全年日历", body)
         self.assertIn("/456/attempts/1", body)
         self.assertEqual(self.notify(), "updated")
         self.assertEqual(len(self.writes), 1)
@@ -62,15 +62,26 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(self.notify(), "healthy")
         self.assertEqual(len(self.writes), 3)
 
-    def test_forecast_outcome_never_masks_the_original_failure(self):
-        self.steps.insert(0, {"name": alert.FORECAST_COMMIT, "conclusion": "success"})
+    def test_forecast_and_safety_window_outcomes_never_mask_failure_or_close_alert(self):
+        self.steps.insert(0, {"name": alert.SAFETY_CHECK, "conclusion": "success"})
+        self.steps.insert(1, {"name": alert.FORECAST_COMMIT, "conclusion": "success"})
         self.assertEqual(self.notify(), "opened")
-        self.assertIn("未同步到腾讯云", self.issues[0]["body"])
+        body = self.issues[0]["body"]
+        self.assertIn("1 月 1 日–15 日安全期日历", body)
+        self.assertIn("未同步到腾讯云", body)
         self.steps[0]["conclusion"] = "failure"
+        self.steps[1]["conclusion"] = "failure"
         self.assertEqual(self.notify(), "updated")
-        self.assertIn("预测也未完成", self.issues[0]["body"])
-        self.assertIn("财政部公告", self.issues[0]["body"])
+        body = self.issues[0]["body"]
+        self.assertIn("安全期日历同步未完成", body)
+        self.assertIn("预测也未完成", body)
+        self.assertIn("财政部公告", body)
         self.assertEqual(len(self.issues), 1)
+        # 即使安全期核对通过，也绝不能关闭正式发布告警
+        self.run["conclusion"] = "success"
+        self.steps = [{"name": alert.SAFETY_CHECK, "conclusion": "success"}]
+        self.assertEqual(self.notify(), "waiting")
+        self.assertNotIn("state", self.issues[0])
 
     def test_forecast_job_failure_without_steps_is_reported(self):
         jobs = {"jobs": [{"name": "sync", "conclusion": "failure", "steps": self.steps},

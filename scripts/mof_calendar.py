@@ -184,11 +184,20 @@ def prepare(year, spans):
         return False
     paths = [calendar.ROOT / f"public_data/{prefix}/calendar/{year}.json"
              for prefix in ("v2", "v2/v2")]
-    if any(path.exists() for path in paths):
-        raise ValueError("存在未纳入休市配置的日历，请检查后再发布")
+    upgrading_safety_window = False
+    for path in paths:
+        if path.exists():
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if not calendar.is_safety_window(year, existing):
+                raise ValueError("存在未纳入休市配置的日历，请检查后再发布")
+            upgrading_safety_window = True
     ranges = [(dt.date.fromisoformat(i["start"]), dt.date.fromisoformat(i["end"]), i["name"])
               for i in spans]
     entries = calendar.draw_entries(year, ranges)
+    if upgrading_safety_window:
+        safe = calendar.safety_window_entries(year)
+        if entries[:len(safe)] != safe:
+            raise ValueError("正式公告与已发布安全期日历冲突，停止自动同步")
     if calendar.verify(year, {"entries": entries})[1]:
         raise ValueError("推演结果与实际开奖不符")
     config["years"][str(year)] = spans

@@ -7,6 +7,7 @@ from pathlib import Path
 
 SYNC = ".github/workflows/sync-calendar.yml"
 API_CHECK = "Compare live app API with the published calendar"
+SAFETY_CHECK = "Verify live app API matches safety-window calendar"
 DISCOVERY = "Discover and validate official notice or select confirmed calendar"
 FORECAST_COMMIT = "Commit predictions only"
 PHASES = {
@@ -16,6 +17,12 @@ PHASES = {
     "Publish only the verified closures and two calendar paths": "提交正式日历",
     "Insert missing calendar entries and compare database readback": "同步或回读腾讯云",
     API_CHECK: "核对 App 接口",
+    "Generate pre-Spring-Festival safety window (Jan 1–15)": "生成春节前安全期日历",
+    "Test calendar rules and safety window": "测试安全期日历规则",
+    "Check CloudBase for conflicting issues before safety-window sync": "检查安全期云端冲突",
+    "Publish only the safety-window calendar mirrors": "提交安全期日历镜像",
+    "Insert safety-window calendar entries into CloudBase": "同步安全期到腾讯云",
+    SAFETY_CHECK: "核对安全期 App 接口",
     "Test calendar rules": "测试预测规则",
     "Forecast the missing notice year": "获取节假日或生成预测",
     FORECAST_COMMIT: "提交预测",
@@ -90,7 +97,13 @@ def notify(repo, run):
     phase = PHASES.get(failed, "工作流未正常完成")
     detail = f"**{label}** 未完成。\n\n- 环节为{phase}\n- GitHub 状态为 `{status}`\n- [查看本次运行]({link})"
     if key == "official" and failed == DISCOVERY:
-        detail += "\n\n请核对[财政部公告栏](https://zhs.mof.gov.cn/zhengcefabu/)。本次未发布正式日历。"
+        detail += "\n\n请核对[财政部公告栏](https://zhs.mof.gov.cn/zhengcefabu/)。本次未发布正式全年日历。"
+        if any(s["name"] == SAFETY_CHECK and s["conclusion"] == "success" for s in steps):
+            detail += "已同步 1 月 1 日–15 日安全期日历至 GitHub 与腾讯云，保障元旦至 1 月中旬不断档（正式公告发布后自动替换并失效）。"
+        elif (any(s["name"] == SAFETY_CHECK for s in steps)
+              or any("safety" in (job.get("name") or "").lower()
+                     and job.get("conclusion") not in {None, "skipped"} for job in jobs)):
+            detail += "安全期日历同步未完成，跨年 1 月初可能断档，请尽快检查。"
         if any(s["name"] == FORECAST_COMMIT and s["conclusion"] == "success" for s in steps):
             detail += f"[同年预测稿](https://github.com/{repo}/tree/main/forecasts)已生成或保持不变，未同步到腾讯云。"
         elif (any(s["name"] == FORECAST_COMMIT for s in steps)

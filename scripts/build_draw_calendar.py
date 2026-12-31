@@ -28,6 +28,89 @@ OUT_DIR = ROOT / "public_data/v2/calendar"
 
 # 期号 7 位（含完整年份）的彩种，其余为 5 位（年份取后两位）
 WIDE_ISSUE = {"ssq", "fc3d", "qlc", "kl8"}
+# 历史上正月初一最早为 1 月 21 日，春节休市绝不会早于 1 月 16 日；
+# 1 月 1–15 日安全期 100% 不受春节休市影响，可在年底未拿到公告时保障跨年不断档。
+SAFETY_WINDOW_END = (1, 15)
+
+
+def configured_years():
+    return json.loads(CLOSURES.read_text(encoding="utf-8")).get("years", {})
+
+
+def safety_window_entries(year):
+    """生成 1 月 1 日至 1 月 15 日的安全期期次，不依赖外部网络和休市公告。"""
+    end = dt.date(year, *SAFETY_WINDOW_END).isoformat()
+    return [item for item in draw_entries(year, []) if item["date"] <= end]
+
+
+def is_safety_window(year, payload):
+    return (
+        isinstance(payload, dict)
+        and payload.get("schema") == "duigehao.lottery.calendar"
+        and payload.get("version") == 2
+        and payload.get("year") == year
+        and bool(payload.get("generated_at"))
+        and payload.get("entries") == safety_window_entries(year)
+    )
+
+
+def safety_window_active(year, today):
+    """仅当目标年尚无正式配置且北京时间在 1 月 1–15 日内生效；一旦配置正式休市立即失效。"""
+    if str(year) in configured_years():
+        return False
+    return dt.date(year, 1, 1) <= today <= dt.date(year, *SAFETY_WINDOW_END)
+
+
+def preserve_safety_window(year, today):
+    """在 1 月 1–15 日且尚无正式休市配置时核验现有安全期日历；正式配置到位或超期后返回 None。"""
+    if not safety_window_active(year, today):
+        return None
+    target = OUT_DIR / f"{year}.json"
+    if not target.exists():
+        raise SystemExit(f"{year} 年未配置正式休市，且缺少安全期日历 {target}")
+    existing = json.loads(target.read_text(encoding="utf-8"))
+    if not is_safety_window(year, existing):
+        raise SystemExit(f"{year} 年未配置正式休市，且 {target} 不是有效的 1 月 1–15 日安全期日历")
+    checked, problems = verify(year, existing)
+    if problems:
+        raise SystemExit(f"{year} 年安全期日历与真实开奖不符：{problems[0]}")
+    return len(existing["entries"]), checked
+
+
+def write_safety_window(year):
+    """写入 1 月 1–15 日安全期双镜像；已配置正式年份或已有非安全期文件时拒绝写入。"""
+    if not 2000 <= year <= 2100:
+        raise ValueError("年份超出日历服务范围")
+    if str(year) in configured_years():
+        raise ValueError(f"{year} 年已配置正式休市日历，安全期不再生效")
+    paths = [ROOT / f"public_data/{prefix}/calendar/{year}.json" for prefix in ("v2", "v2/v2")]
+    existing_valid = []
+    for path in paths:
+        if not path.exists():
+            existing_valid.append(False)
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not is_safety_window(year, data):
+            raise ValueError(f"{path} 存在非安全期日历，拒绝覆盖")
+        existing_valid.append(True)
+    entries = safety_window_entries(year)
+    checked, problems = verify(year, {"entries": entries})
+    if problems:
+        raise ValueError(f"{year} 年安全期日历与实际开奖不符，首处为 {problems[0]}")
+    if all(existing_valid):
+        return len(entries), False, checked
+    payload = {
+        "schema": "duigehao.lottery.calendar",
+        "version": 2,
+        "year": year,
+        "generated_at": dt.datetime.now(BEIJING).isoformat(timespec="seconds"),
+        "entries": entries,
+    }
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    return len(entries), True, checked
 
 
 def load_closures(year):
@@ -143,12 +226,15 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--no-verify", action="store_true")
     mode.add_argument("--check", action="store_true", help="只读核对指定年，省略年份时检查所有配置年份")
+    mode.add_argument("--safety-window", action="store_true",
+                      help="仅为尚未配置正式休市的年份生成 1 月 1–15 日安全期双镜像")
+    mode.add_argument("--allow-safety-window", action="store_true",
+                      help="供日常镜像同步在 1 月 1–15 日未配置正式休市时保留并核验已发布安全期")
     args = parser.parse_args()
 
     if args.check:
         if args.year is None:
-            config = json.loads(CLOSURES.read_text(encoding="utf-8"))
-            years = sorted(map(int, config["years"]))
+            years = sorted(map(int, configured_years()))
         else:
             years = [args.year]
         if not years:
@@ -159,7 +245,24 @@ if __name__ == "__main__":
             print(f"{year} 年两份日历一致，共 {total} 期，{result}")
         raise SystemExit(0)
 
-    year = args.year if args.year is not None else dt.datetime.now(BEIJING).year
+    today = dt.datetime.now(BEIJING).date()
+    year = args.year if args.year is not None else today.year
+
+    if args.safety_window:
+        total, changed, checked = write_safety_window(year)
+        action = "已写入安全期双镜像" if changed else "安全期双镜像已是最新"
+        print(f"### {year} 年春节前安全期日历（01-01 至 01-15）")
+        print(f"- {action}，共 {total} 期（已比对 {checked} 期实际开奖）")
+        print("- 仅用于防止跨年 1 月初断档；正式公告发布并写入休市配置后自动替换并失效。")
+        raise SystemExit(0)
+
+    if args.allow_safety_window:
+        preserved = preserve_safety_window(year, today)
+        if preserved is not None:
+            total, checked = preserved
+            print(f"⚠ {year} 年尚无正式休市配置，保留 01-01 至 01-15 安全期日历（{total} 期，已比对 {checked} 期实际开奖）")
+            raise SystemExit(0)
+
     payload = build(year)
     if not args.no_verify:
         checked, problems = verify(year, payload)
