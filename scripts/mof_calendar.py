@@ -9,6 +9,7 @@ import sys
 import time
 import unicodedata
 from html.parser import HTMLParser
+from http.client import HTTPException
 from urllib.error import URLError
 from urllib.parse import urljoin
 from urllib.request import HTTPRedirectHandler, build_opener
@@ -46,7 +47,7 @@ def fetch(url):
                 return raw.decode("utf-8-sig")
             except UnicodeDecodeError:
                 return raw.decode("gb18030")
-        except (URLError, TimeoutError):
+        except (URLError, TimeoutError, HTTPException, ConnectionError):
             if attempt == 2:
                 raise
             time.sleep(2 ** attempt)
@@ -152,7 +153,7 @@ def discover(year):
     for base in LISTS:
         try:
             html = fetch(base)
-        except (URLError, TimeoutError) as exc:
+        except (URLError, TimeoutError, HTTPException, ConnectionError) as exc:
             print(f"栏目暂不可用 {base} ({type(exc).__name__})", file=sys.stderr)
             continue
         urls.update(candidates(html, base, year))
@@ -213,12 +214,17 @@ def run(today, manual_year=None):
         # 保留原工作流按年份手动补同步已提交正式数据的入口。
         calendar.check_published(year)
         return year
-    spans = discover(year)
-    if spans is None:
-        if today >= dt.date(year - 1, 12, 28):
-            raise RuntimeError(f"临近或已经跨年，仍未找到 {year} 年财政部公告")
-        print(f"暂未发现 {year} 年公告，保留预测，跳过发布。")
-        return None
+    try:
+        spans = discover(year)
+        if spans is None:
+            raise RuntimeError(f"未找到 {year} 年财政部公告")
+    except (OSError, HTTPException, ValueError, RuntimeError):
+        # 只有公告不可用才请求预测。正式日历校验、提交或云端出错不能用预测兜底。
+        output = os.environ.get("GITHUB_OUTPUT")
+        if output and str(year) not in json.loads(calendar.CLOSURES.read_text(encoding="utf-8"))["years"]:
+            with open(output, "a", encoding="utf-8") as f:
+                print(f"fallback_year={year}", file=f)
+        raise
     for item in spans:
         print(item["name"], item["start"], item["end"], item["days"], "天")
     print("已生成正式日历" if prepare(year, spans) else "正式日历与公告一致")

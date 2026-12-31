@@ -44,7 +44,7 @@ class AlertTests(unittest.TestCase):
         body = self.issues[0]["body"]
         self.assertIn("@maintainer", body)
         self.assertIn("财政部公告", body)
-        self.assertIn("12 月 28 日", body)
+        self.assertIn("未发布正式日历", body)
         self.assertIn("/456/attempts/1", body)
         self.assertEqual(self.notify(), "updated")
         self.assertEqual(len(self.writes), 1)
@@ -62,12 +62,33 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(self.notify(), "healthy")
         self.assertEqual(len(self.writes), 3)
 
-    def test_manual_and_forecast_success_do_not_clear_official_failure(self):
+    def test_forecast_outcome_never_masks_the_original_failure(self):
+        self.steps.insert(0, {"name": alert.FORECAST_COMMIT, "conclusion": "success"})
+        self.assertEqual(self.notify(), "opened")
+        self.assertIn("未同步到腾讯云", self.issues[0]["body"])
+        self.steps[0]["conclusion"] = "failure"
+        self.assertEqual(self.notify(), "updated")
+        self.assertIn("预测也未完成", self.issues[0]["body"])
+        self.assertIn("财政部公告", self.issues[0]["body"])
+        self.assertEqual(len(self.issues), 1)
+
+    def test_forecast_job_failure_without_steps_is_reported(self):
+        jobs = {"jobs": [{"name": "sync", "conclusion": "failure", "steps": self.steps},
+                         {"name": "forecast / forecast", "conclusion": "cancelled", "steps": []}]}
+        with patch.object(alert, "api", side_effect=[[], jobs, {"assignees": [{"login": "maintainer"}]}]) as mocked:
+            self.assertEqual(self.notify(), "opened")
+            body = mocked.call_args_list[-1].kwargs["body"]
+        self.assertIn("预测也未完成", body)
+        self.assertIn("财政部公告", body)
+
+    def test_manual_success_does_not_clear_official_failure(self):
         self.assertEqual(self.notify(), "opened")
         self.run.update(conclusion="success", display_title="Resync calendar 2026")
         self.assertEqual(self.notify(), "healthy")
-        self.run.update(path=alert.FORECAST, conclusion="timed_out")
+        self.run.update(conclusion="timed_out")
         self.assertEqual(self.notify(), "opened")
+        self.assertNotIn("预测", self.issues[1]["body"])
+        self.steps = [{"name": alert.API_CHECK, "conclusion": "success"}]
         self.run.update(conclusion="success")
         self.assertEqual(self.notify(), "closed")
         self.assertEqual(len(self.issues), 2)

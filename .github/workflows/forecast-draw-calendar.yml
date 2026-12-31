@@ -1,23 +1,22 @@
 name: Forecast draw calendar
 
 on:
-  workflow_dispatch:
-  schedule:
-    # Tuesday 16:37 Beijing, after the calendar projects' Monday refresh.
-    - cron: "37 8 * * 2"
+  workflow_call:
+    inputs:
+      year:
+        required: true
+        type: string
 
 permissions:
   contents: write
-
-concurrency:
-  group: forecast-draw-calendar
-  cancel-in-progress: false
 
 jobs:
   forecast:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    env:
+      TARGET_YEAR: ${{ inputs.year }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,17 +26,14 @@ jobs:
           python-version: "3.11"
       - name: Test calendar rules
         run: python -m unittest discover -s tests
-      - name: Refresh the next unconfirmed year
+      - name: Forecast the missing notice year
         run: |
           set -o pipefail
-          python scripts/forecast_draw_calendar.py | tee -a "$GITHUB_STEP_SUMMARY"
+          python scripts/forecast_draw_calendar.py --year "$TARGET_YEAR" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Commit predictions only
         run: |
           git diff --exit-code -- config/closures.json public_data
-          shopt -s nullglob
-          files=(forecasts/[0-9][0-9][0-9][0-9].json)
-          if (( ${#files[@]} == 0 )); then exit 0; fi
-          git add -- "${files[@]}"
+          git add -- "forecasts/$TARGET_YEAR.json"
           if git diff --cached --quiet; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

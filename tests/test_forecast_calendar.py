@@ -89,6 +89,6 @@ class ForecastTests(unittest.TestCase):
         for year, expected in [(2026, ("02-15", "02-23")), (2027, ("02-05", "02-13"))]:
             first = dt.date(year, 2, 17 if year == 2026 else 6)
             self.assertEqual(tuple(d.strftime("%m-%d") for d in fc.estimate_break(first)), expected)
-        self.assertEqual(fc.target_year(dt.date(2026, 12, 31), {"2027"}), 2028)
-        self.assertEqual(fc.target_year(dt.date(2027, 1, 1), {"2027"}), 2028)
-        self.assertIsNone(fc.target_year(dt.date(2027, 1, 1), {"2028", "2029"}))
+        for today in (dt.date(2026, 12, 29), dt.date(2027, 1, 1)):
+            self.assertIsNone(fc.target_year(today, {"2027"}))
+            self.assertEqual(fc.target_year(today, {"2026"}), 2027)

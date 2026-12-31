@@ -5,10 +5,10 @@ import re
 import subprocess
 from pathlib import Path
 
-FORECAST = ".github/workflows/forecast-draw-calendar.yml"
 SYNC = ".github/workflows/sync-calendar.yml"
 API_CHECK = "Compare live app API with the published calendar"
 DISCOVERY = "Discover and validate official notice or select confirmed calendar"
+FORECAST_COMMIT = "Commit predictions only"
 PHASES = {
     DISCOVERY: "查找或核验财政部公告",
     "Check both mirrors, real draws and SDK contracts": "校验日历与镜像",
@@ -17,8 +17,8 @@ PHASES = {
     "Insert missing calendar entries and compare database readback": "同步或回读腾讯云",
     API_CHECK: "核对 App 接口",
     "Test calendar rules": "测试预测规则",
-    "Refresh the next unconfirmed year": "获取节假日或生成预测",
-    "Commit predictions only": "提交预测",
+    "Forecast the missing notice year": "获取节假日或生成预测",
+    FORECAST_COMMIT: "提交预测",
 }
 
 
@@ -32,8 +32,6 @@ def api(path, method="GET", **payload):
 
 
 def scope(run):
-    if run["path"] == FORECAST:
-        return "forecast", "日历预测"
     if run["path"] != SYNC:
         raise ValueError("Unexpected workflow")
     # A manual repair of an old year cannot resolve an automatic publication failure.
@@ -77,21 +75,28 @@ def notify(repo, run):
     except subprocess.CalledProcessError:
         if status == "success":
             raise
+        jobs = []
         steps = []  # The issue should still be sent if step details are unavailable.
     if status == "success":
-        # No notice before Dec 28 is a normal no-op, not proof of a completed sync.
-        if run["path"] == SYNC and not any(
+        if not any(
                 s["name"] == API_CHECK and s["conclusion"] == "success" for s in steps):
             return "waiting"
         api(f"repos/{repo}/issues/{issue['number']}", "PATCH", state="closed",
             state_reason="completed", body=issue["body"] + f"\n\n已恢复。[查看通过的运行]({link})")
         return "closed"
 
-    failed = next((s["name"] for s in steps if s["conclusion"] in {"failure", "cancelled", "timed_out"}), "")
+    failures = [s["name"] for s in steps if s["conclusion"] in {"failure", "cancelled", "timed_out"}]
+    failed = DISCOVERY if DISCOVERY in failures else next(iter(failures), "")
     phase = PHASES.get(failed, "工作流未正常完成")
     detail = f"**{label}** 未完成。\n\n- 环节为{phase}\n- GitHub 状态为 `{status}`\n- [查看本次运行]({link})"
     if key == "official" and failed == DISCOVERY:
-        detail += "\n\n请核对[财政部公告栏](https://zhs.mof.gov.cn/zhengcefabu/)。12 月 28 日起仍未发现下一年度公告也会触发提醒。"
+        detail += "\n\n请核对[财政部公告栏](https://zhs.mof.gov.cn/zhengcefabu/)。本次未发布正式日历。"
+        if any(s["name"] == FORECAST_COMMIT and s["conclusion"] == "success" for s in steps):
+            detail += f"[同年预测稿](https://github.com/{repo}/tree/main/forecasts)已生成或保持不变，未同步到腾讯云。"
+        elif (any(s["name"] == FORECAST_COMMIT for s in steps)
+              or any("forecast" in (job.get("name") or "").lower()
+                     and job.get("conclusion") not in {None, "skipped"} for job in jobs)):
+            detail += "同年预测也未完成，请一并检查。"
     body = f"{marker}\n@{owner} {detail}\n\n后续失败会更新此处，恢复后自动关闭。"
     if issue:
         if issue["body"] != body:

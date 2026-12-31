@@ -11,6 +11,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 from build_draw_calendar import BEIJING, CLOSURES, ROOT, draw_entries, load_closures
+from mof_calendar import automatic_year
 
 HKO = "https://www.hko.gov.hk/tc/gts/time/calendar/text/files/T{}c.txt"
 HOLIDAYS = "https://wenjin-cloudbase-d1empq882391ac1-1311287495.ap-shanghai.app.tcloudbase.com/holidays/v1"
@@ -113,8 +114,8 @@ def forecast(year):
 
 
 def target_year(today, configured):
-    # 次年已经确认时，提前准备再下一年的初稿。
-    return next((y for y in (today.year + 1, today.year + 2) if str(y) not in configured), None)
+    year = automatic_year(today)
+    return None if str(year) in configured else year
 
 
 def save_prediction(data):
@@ -157,7 +158,7 @@ if __name__ == "__main__":
         if expected != [(i["start"], i["end"]) for i in data["closures"]]:
             raise SystemExit("预测与已确认安排不同，以正式配置为准")
         print("回测吻合，未写入任何文件。")
-    elif year <= today.year:
-        raise SystemExit("仅允许写入未来年份的预测")
+    elif year < automatic_year(today):
+        raise SystemExit("只允许预测下一年或在一月补预测当年")
     else:
         print("已更新预测" if save_prediction(data) else "预测无变化")

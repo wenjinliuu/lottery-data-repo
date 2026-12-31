@@ -10,9 +10,8 @@ on:
         type: string
 
   schedule:
-    # 17:47 Asia/Shanghai. January retries the year that just started.
-    - cron: "47 9 * 11,12 *"
-    - cron: "47 9 1-14 1 *"
+    # 17:47 Asia/Shanghai, two days after the latest 2020–2027 notice, plus two rechecks.
+    - cron: "47 9 29-31 12 *"
 
 permissions:
   contents: write
@@ -26,6 +25,8 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      fallback_year: ${{ steps.notice.outputs.fallback_year }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +38,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Discover and validate official notice or select confirmed calendar
+        id: notice
         env:
           REQUESTED_YEAR: ${{ inputs.year }}
         run: |
@@ -93,3 +95,11 @@ jobs:
               assert actual[key] == expected[key], f"API mismatch: {key}"
           print(year, "API entries verified:", len(actual["entries"]))
           PY
+
+  forecast:
+    needs: sync
+    # Keep the failed sync visible to Calendar alerts, even if the forecast succeeds.
+    if: failure() && needs.sync.outputs.fallback_year != ''
+    uses: ./.github/workflows/forecast-draw-calendar.yml
+    with:
+      year: ${{ needs.sync.outputs.fallback_year }}

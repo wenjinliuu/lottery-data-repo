@@ -1,6 +1,7 @@
 """离线验证财政部公告识别、发布边界和重试。"""
 import datetime as dt
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -66,15 +67,35 @@ class NoticeTests(unittest.TestCase):
         with patch.object(mof, "fetch", side_effect=pages.__getitem__), self.assertRaises(ValueError):
             mof.discover(2027)
 
-    def test_no_announcement_no_publish_and_late_notice_is_visible(self):
-        with patch.object(mof, "fetch", return_value=OTHER), patch.object(mof, "prepare") as publish:
-            self.assertIsNone(mof.run(dt.date(2026, 11, 1)))
-            for today in (dt.date(2026, 12, 28), dt.date(2027, 1, 1)):
-                with self.assertRaisesRegex(RuntimeError, "2027"):
-                    mof.run(today)
+    def test_missing_or_invalid_notice_fails_immediately_and_requests_same_year_only(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mof, "prepare") as publish:
+            output = Path(tmp) / "output"
+            config = Path(tmp) / "config"
+            config.write_text('{"years":{}}')
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), patch.object(mof.calendar, "CLOSURES", config):
+                for today, result in [(dt.date(2026, 12, 29), None), (dt.date(2026, 12, 30), URLError("offline")),
+                                      (dt.date(2027, 1, 1), ValueError("invalid notice"))]:
+                    output.write_text("")
+                    with patch.object(mof, "discover", side_effect=[result]) as discover:
+                        with self.assertRaises((RuntimeError, URLError, ValueError)):
+                            mof.run(today)
+                        discover.assert_called_once_with(2027)
+                    self.assertEqual(output.read_text(), "fallback_year=2027\n")
             publish.assert_not_called()
-        with patch.object(mof, "fetch", side_effect=URLError("offline")), self.assertRaises(RuntimeError):
-            mof.discover(2027)
+
+    def test_no_prediction_for_confirmed_manual_or_prepare_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), patch.object(mof, "discover", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "2027"):
+                    mof.run(dt.date(2026, 12, 29))
+                with self.assertRaises(SystemExit):
+                    mof.run(dt.date(2026, 12, 29), 2099)
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(output)), patch.object(mof, "discover", return_value=[]), \
+                    patch.object(mof, "prepare", side_effect=ValueError("conflict")):
+                with self.assertRaisesRegex(ValueError, "conflict"):
+                    mof.run(dt.date(2027, 12, 29))
+            self.assertFalse(output.exists())
 
     def test_new_year_then_retry_and_conflict(self):
         pages = dict(zip(mof.LISTS, [LIST, LIST.replace(LINK, URL), OTHER]))

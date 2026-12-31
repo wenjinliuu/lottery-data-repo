@@ -2,7 +2,7 @@ name: Calendar alerts
 
 on:
   workflow_run:
-    workflows: ["Forecast draw calendar", "Sync draw calendar to CloudBase"]
+    workflows: ["Sync draw calendar to CloudBase"]
     types: [completed]
     branches: [main]
 
